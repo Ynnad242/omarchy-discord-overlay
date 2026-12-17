@@ -26,8 +26,11 @@ import Quickshell.Widgets
 // hint opens settings: when to show the overlay (always / only while a game is
 // running) and buttons to add removed widgets back.
 // The overlay always steps aside while the main Discord window is on screen.
-// Enabled widgets never overlap: dragging slides along whatever is in the
-// way, and when one appears or grows the others move to the nearest free spot.
+// Widgets on screen never overlap: dragging slides along whatever is in the
+// way. Where you put a widget is its home; if another one appears or grows
+// over it, the one with the lower priority steps to the nearest free spot for
+// as long as it has to, then goes back home. The widget you last moved or
+// resized has the highest priority; one you just added back, the lowest.
 Item {
   id: root
 
@@ -341,7 +344,9 @@ Item {
       sinceLastPress: Date.now() - root.lastPopoutPress, autoPopoutAddress: root.autoPopoutAddress,
       popoutGeom: root.popoutGeom, selfNames: root.selfNames, liveNames: root.liveNames,
       streamTiles: root.streamTiles.map(t => t.name), cameraTiles: root.cameraTiles.map(t => t.name),
-      cameraEnabled: root.cameraEnabled, pad: root.pad
+      cameraEnabled: root.cameraEnabled, pad: root.pad, priority: root.priority, displaced: root.displaced,
+      layout: root.widgets().map(w => ({ key: w.key, x: w.item.x, y: w.item.y, w: w.item.width, h: w.item.height,
+                                          homeX: w.item.homeX, homeY: w.item.homeY }))
     })
   }
 
@@ -362,6 +367,7 @@ Item {
       streamEnabled: root.streamEnabled,
       autoPopout: root.autoPopout,
       autoPopoutAddress: root.autoPopoutAddress,
+      priority: root.priority,
       extraGameClasses: root.extraGameClasses,
       cameraEnabled: root.cameraEnabled,
       showOwnCamera: root.showOwnCamera,
@@ -388,6 +394,7 @@ Item {
         if (s.autoPopout !== undefined) root.autoPopout = s.autoPopout
         if (s.autoPopoutAddress) root.autoPopoutAddress = s.autoPopoutAddress
         if (s.extraGameClasses) root.extraGameClasses = s.extraGameClasses
+        if (Array.isArray(s.priority)) root.priority = s.priority
         if (s.cameraEnabled !== undefined) root.cameraEnabled = s.cameraEnabled
         if (s.showOwnCamera !== undefined) root.showOwnCamera = s.showOwnCamera
         if (s.camera) {
@@ -651,12 +658,13 @@ Item {
   // ── Keeping widgets apart ───────────────────────────────────────────────
   readonly property int widgetGap: 10
 
+  // Widgets on screen right now (all enabled ones while editing).
   function widgets() {
     return [
-      { item: stream, on: root.streamEnabled, place: (x, y) => { root.streamX = x; root.streamY = y } },
-      { item: camera, on: root.cameraEnabled, place: (x, y) => { root.cameraX = x; root.cameraY = y } },
-      { item: voice, on: root.voiceEnabled, place: (x, y) => { root.voiceX = x; root.voiceY = y } },
-      { item: controller, on: root.controllerEnabled, place: (x, y) => { root.controllerX = x; root.controllerY = y } }
+      { key: "stream", item: stream, on: root.streamShown, place: (x, y) => { root.streamX = x; root.streamY = y } },
+      { key: "camera", item: camera, on: root.cameraShown, place: (x, y) => { root.cameraX = x; root.cameraY = y } },
+      { key: "voice", item: voice, on: root.voiceShown, place: (x, y) => { root.voiceX = x; root.voiceY = y } },
+      { key: "controller", item: controller, on: root.controllerShown, place: (x, y) => { root.controllerX = x; root.controllerY = y } }
     ].filter(w => w.on)
   }
 
@@ -703,6 +711,11 @@ Item {
     const list = root.widgets()
     const me = list.find(w => w.item === item)
     if (!me) return
+    if (root.displaced[me.key]) {
+      const d = Object.assign({}, root.displaced)
+      delete d[me.key]
+      root.displaced = d
+    }
     const others = list.filter(w => w !== me).map(w => rectOf(w.item))
     const stuck = !isClear(rectOf(item), others) // already overlapping: let it out
     for (const c of [[x, y], [x, item.y], [item.x, y]]) {
@@ -710,32 +723,44 @@ Item {
     }
   }
 
-  // keep: widget that holds its place (just resized/grew); last: widget that
-  // gives way to everything (just added back).
-  property Item resolveKeep: null
-  property Item resolveLast: null
+  // Who keeps its home when two widgets want the same space: first in the
+  // list wins. Saved, so it survives restarts.
+  property var priority: ["voice", "controller", "camera", "stream"]
+  // Where widgets were moved to make room: { key: { x, y } }. Never saved;
+  // recomputed from the homes whenever anything changes.
+  property var displaced: ({})
+
+  function keyOf(item) {
+    return item === stream ? "stream" : item === camera ? "camera" : item === voice ? "voice" : "controller"
+  }
+
+  // keep: widget the user just moved or resized, goes first; last: widget
+  // just added back, goes last. Plain size changes (someone joined, started
+  // their camera) don't change who goes first.
   function queueResolve(keep, last) {
-    if (keep) root.resolveKeep = keep
-    if (last) root.resolveLast = last
+    let order = root.priority.slice()
+    if (keep) { const k = keyOf(keep); order = [k].concat(order.filter(o => o !== k)) }
+    if (last) { const k = keyOf(last); order = order.filter(o => o !== k).concat([k]) }
+    if (order.join() !== root.priority.join()) { root.priority = order; if (root.stateLoaded) root.saveState() }
     resolveTimer.restart()
   }
 
   function resolveOverlaps() {
     if (win.width <= 0 || win.height <= 0) return
-    const rank = w => w.item === root.resolveKeep ? 0 : w.item === root.resolveLast ? 2 : 1
+    const rank = w => { const i = root.priority.indexOf(w.key); return i < 0 ? 99 : i }
     const list = root.widgets().sort((a, b) => rank(a) - rank(b))
-    root.resolveKeep = null
-    root.resolveLast = null
-    const placed = []
-    let moved = false
+    const placed = [], moved = {}
     for (const w of list) {
-      const r = rectOf(w.item)
+      const r = { x: w.item.homeX, y: w.item.homeY, w: w.item.width, h: w.item.height }
       const f = freeSpot(r, placed)
-      if (f.x !== r.x || f.y !== r.y) { w.place(f.x, f.y); moved = true }
+      if (f.x !== r.x || f.y !== r.y) moved[w.key] = { x: f.x, y: f.y }
       placed.push(f)
     }
-    if (moved) root.saveState()
+    if (JSON.stringify(moved) !== JSON.stringify(root.displaced)) root.displaced = moved
   }
+  // Anything shown or hidden: work the layout out again.
+  readonly property string shownSet: [root.streamShown, root.cameraShown, root.voiceShown, root.controllerShown].join()
+  onShownSetChanged: queueResolve(null, null)
 
   Timer {
     id: resolveTimer
@@ -755,6 +780,7 @@ Item {
     onPressed: mouse => {
       start = mapToItem(null, mouse.x, mouse.y)
       origin = Qt.point(target.x, target.y)
+      root.queueResolve(target, null)
     }
     onPositionChanged: mouse => {
       const p = mapToItem(null, mouse.x, mouse.y)
@@ -863,11 +889,15 @@ Item {
     // ── Voice ─────────────────────────────────────────────────────────────
     Rectangle {
       id: voice
-      onWidthChanged: root.queueResolve(voice, null)
-      onHeightChanged: root.queueResolve(voice, null)
+      onWidthChanged: root.queueResolve(null, null)
+      onHeightChanged: root.queueResolve(null, null)
       visible: root.voiceShown
-      x: root.voiceX >= 0 ? Math.min(root.voiceX, win.width - width) : 20
-      y: root.voiceY >= 0 ? Math.min(root.voiceY, win.height - height) : 20
+      readonly property real homeX: root.voiceX >= 0 ? Math.min(root.voiceX, win.width - width) : 20
+      readonly property real homeY: root.voiceY >= 0 ? Math.min(root.voiceY, win.height - height) : 20
+      onHomeXChanged: root.queueResolve(null, null)
+      onHomeYChanged: root.queueResolve(null, null)
+      x: root.displaced.voice ? root.displaced.voice.x : homeX
+      y: root.displaced.voice ? root.displaced.voice.y : homeY
       width: Math.max(voiceList.width, placeholder.visible ? placeholder.implicitWidth : 0) + 16
       height: (placeholder.visible ? placeholder.implicitHeight : voiceList.height) + 16
       radius: 10
@@ -993,11 +1023,15 @@ Item {
     // and laid out in a grid sized to the count.
     Item {
       id: stream
-      onWidthChanged: root.queueResolve(stream, null)
-      onHeightChanged: root.queueResolve(stream, null)
+      onWidthChanged: root.queueResolve(null, null)
+      onHeightChanged: root.queueResolve(null, null)
       visible: root.streamShown
-      x: root.streamX >= 0 ? Math.min(root.streamX, win.width - width) : win.width - width - 20
-      y: root.streamY >= 0 ? Math.min(root.streamY, win.height - height) : 20
+      readonly property real homeX: root.streamX >= 0 ? Math.min(root.streamX, win.width - width) : win.width - width - 20
+      readonly property real homeY: root.streamY >= 0 ? Math.min(root.streamY, win.height - height) : 20
+      onHomeXChanged: root.queueResolve(null, null)
+      onHomeYChanged: root.queueResolve(null, null)
+      x: root.displaced.stream ? root.displaced.stream.x : homeX
+      y: root.displaced.stream ? root.displaced.stream.y : homeY
       width: root.streamWidth
       height: streamWall.height
 
@@ -1072,7 +1106,7 @@ Item {
 
       ResizeGrip {
         target: stream
-        onPinned: { root.streamX = stream.x; root.streamY = stream.y }
+        onPinned: { root.streamX = stream.x; root.streamY = stream.y; root.queueResolve(stream, null) }
         onResized: w => root.streamWidth = Math.max(root.minStreamWidth, w)
       }
     }
@@ -1081,11 +1115,15 @@ Item {
     // Same hidden pop-out as the streams; the tiles with a camera on.
     Item {
       id: camera
-      onWidthChanged: root.queueResolve(camera, null)
-      onHeightChanged: root.queueResolve(camera, null)
+      onWidthChanged: root.queueResolve(null, null)
+      onHeightChanged: root.queueResolve(null, null)
       visible: root.cameraShown
-      x: root.cameraX >= 0 ? Math.min(root.cameraX, win.width - width) : win.width - width - 20
-      y: root.cameraY >= 0 ? Math.min(root.cameraY, win.height - height) : win.height - height - 20
+      readonly property real homeX: root.cameraX >= 0 ? Math.min(root.cameraX, win.width - width) : win.width - width - 20
+      readonly property real homeY: root.cameraY >= 0 ? Math.min(root.cameraY, win.height - height) : win.height - height - 20
+      onHomeXChanged: root.queueResolve(null, null)
+      onHomeYChanged: root.queueResolve(null, null)
+      x: root.displaced.camera ? root.displaced.camera.x : homeX
+      y: root.displaced.camera ? root.displaced.camera.y : homeY
       width: root.cameraWidth
       height: camWall.height
 
@@ -1142,7 +1180,7 @@ Item {
 
       ResizeGrip {
         target: camera
-        onPinned: { root.cameraX = camera.x; root.cameraY = camera.y }
+        onPinned: { root.cameraX = camera.x; root.cameraY = camera.y; root.queueResolve(camera, null) }
         onResized: w => root.cameraWidth = Math.max(root.minCameraWidth, w)
       }
     }
@@ -1150,11 +1188,15 @@ Item {
     // ── Controller ────────────────────────────────────────────────────────
     Rectangle {
       id: controller
-      onWidthChanged: root.queueResolve(controller, null)
-      onHeightChanged: root.queueResolve(controller, null)
+      onWidthChanged: root.queueResolve(null, null)
+      onHeightChanged: root.queueResolve(null, null)
       visible: root.controllerShown
-      x: root.controllerX >= 0 ? Math.min(root.controllerX, win.width - width) : 20
-      y: root.controllerY >= 0 ? Math.min(root.controllerY, win.height - height) : win.height - height - 20
+      readonly property real homeX: root.controllerX >= 0 ? Math.min(root.controllerX, win.width - width) : 20
+      readonly property real homeY: root.controllerY >= 0 ? Math.min(root.controllerY, win.height - height) : win.height - height - 20
+      onHomeXChanged: root.queueResolve(null, null)
+      onHomeYChanged: root.queueResolve(null, null)
+      x: root.displaced.controller ? root.displaced.controller.x : homeX
+      y: root.displaced.controller ? root.displaced.controller.y : homeY
       width: root.controllerWidth
       height: padView.height + (padNote.visible ? padNote.implicitHeight + 6 : 0)
       radius: 10
@@ -1195,7 +1237,7 @@ Item {
 
       ResizeGrip {
         target: controller
-        onPinned: { root.controllerX = controller.x; root.controllerY = controller.y }
+        onPinned: { root.controllerX = controller.x; root.controllerY = controller.y; root.queueResolve(controller, null) }
         onResized: w => root.controllerWidth = Math.max(root.minControllerWidth, w)
       }
     }

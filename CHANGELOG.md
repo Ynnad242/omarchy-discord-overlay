@@ -5,6 +5,18 @@ reads Discord's accessibility tree, which can change with any Discord update,
 so if something breaks, compare your version (Discord → User Settings, bottom
 of the left column) with the one below.
 
+## 0.8.1 (2026-12-16)
+
+Tested with **Discord 1.0.174**.
+
+- Widgets stay where you put them. When one grows (someone joins and the
+  stream or camera grid gets bigger) or appears over another, the one with
+  the lower priority steps aside only for as long as it has to, then goes
+  back to its spot. Before, the other widget was pushed away and its new
+  place was saved for good. The widget you last moved or resized has the
+  highest priority; one you just added back, the lowest. Hidden widgets no
+  longer take up room.
+
 ## 0.8.0 (2026-12-16)
 
 Tested with **Discord 1.0.174**.
