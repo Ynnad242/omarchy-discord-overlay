@@ -5,6 +5,19 @@ reads Discord's accessibility tree, which can change with any Discord update,
 so if something breaks, compare your version (Discord → User Settings, bottom
 of the left column) with the one below.
 
+## 0.8.0 (2026-12-16)
+
+Tested with **Discord 1.0.174**.
+
+- New **Cameras** widget: everyone's webcam in your call, cropped out of the
+  hidden pop-out and tiled like the streams (auto grid, side by side, or
+  stacked), with its own position, size and layout. Your own camera is left
+  out unless you pick **Include mine** in settings. The overlay now also pops
+  the call out when people only have cameras on and nobody is streaming.
+- Fixed auto pop-outs staying blank: a hidden pop-out that fills the screen
+  floated at the same size, so Discord never laid it out. The overlay now
+  shrinks it while floating, then tiles it again.
+
 ## 0.7.0 (2026-11-10)
 
 Tested with **Discord 1.0.164**.

@@ -12,12 +12,14 @@ Twice a second it checks, and prints one JSON line whenever something changed:
               "focused": false,  # one stream blown up instead of the grid
               "collapsed": false,  # has streams, but Discord never laid them out
               "tiles": [{"name": "alice", "x": 21, "y": 24,
-                         "width": 918, "height": 516}, ...]},
+                         "width": 918, "height": 516}, ...],
+              "cameras": [{"name": "bob", ...}, ...]},  # same, for webcams
    "live": ["alice"]}            # people streaming in your voice channel
 
 "tiles" are where each stream's video sits inside the pop-out window, so the
 overlay can crop away the call header and window buttons, and show every
-stream separately (leaving out your own).
+stream separately (leaving out your own). "cameras" are the people whose
+camera is on, found the same way.
 
 Reads commands from stdin, one per line:
   popout   press Discord's own "Pop Out" button in the main window
@@ -124,34 +126,54 @@ def in_list(node, frame):
     return False
 
 
-TILE_PREFIX = "Call tile, stream, "
+TILE_PREFIX = "Call tile, "
+STREAM_PREFIX = "stream, "
 
 
-def stream_tiles(frame, all_buttons=None):
-    """Every 'Call tile, stream, <user>' button in the frame, in window coords.
+def has_video(tile):
+    """True if a person's call tile is showing their camera.
 
-    In Discord's grid view the tiles sit inside a list; a stream tile outside
-    one is the focused (blown up) stream. A pop-out that opened straight onto a
-    hidden workspace is never laid out, so its tiles are 0 pixels tall
-    ("collapsed"). Returns (tiles, focused tile node, collapsed)."""
-    tiles, focused = [], None
+    The tile button itself is empty; its parent holds a <video> element only
+    while the camera is on (otherwise an avatar)."""
+    try:
+        parent = tile.get_parent()
+        return parent is not None and walk(parent, lambda n: n.get_role_name() == "video")
+    except Exception:
+        return False
+
+
+def call_tiles(frame, all_buttons=None):
+    """Every 'Call tile, stream, <user>' button in the frame (streams) and every
+    'Call tile, <user>' with the camera on (cameras), in window coords.
+
+    In Discord's grid view the tiles sit inside a list; a tile outside one is
+    the focused (blown up) one. A pop-out that opened straight onto a hidden
+    workspace is never laid out, so its tiles are 0 pixels tall ("collapsed").
+    Returns (streams, cameras, focused tile node, collapsed)."""
+    streams, cameras, focused = [], [], None
     collapsed = False
     try:
         for n in all_buttons if all_buttons is not None else buttons(frame):
             name = n.get_name() or ""
             if not name.startswith(TILE_PREFIX):
                 continue
+            name = name[len(TILE_PREFIX):]
             e = n.get_extents(WINDOW)
             if e.width <= 0 or e.height <= 0:
                 collapsed = True
                 continue
-            tiles.append({"name": name[len(TILE_PREFIX):], "x": e.x, "y": e.y,
-                          "width": e.width, "height": e.height})
+            if name.startswith(STREAM_PREFIX):
+                into, name = streams, name[len(STREAM_PREFIX):]
+            elif has_video(n):
+                into = cameras
+            else:
+                continue  # camera off: just an avatar
+            into.append({"name": name, "x": e.x, "y": e.y, "width": e.width, "height": e.height})
             if focused is None and not in_list(n, frame):
                 focused = n
     except Exception:
         pass
-    return tiles, focused, collapsed
+    return streams, cameras, focused, collapsed
 
 
 def voice_users(main):
@@ -224,14 +246,15 @@ def snapshot():
     popout, focused = None, None
     for frame in popouts:
         e = frame.get_extents(WINDOW)
-        tiles, focus, collapsed = stream_tiles(frame)
+        tiles, cameras, focus, collapsed = call_tiles(frame)
         live.update(t["name"] for t in tiles)
-        if tiles or popout is None:
+        if tiles or cameras or popout is None:
             popout = {"title": frame.get_name() or "", "width": e.width, "height": e.height,
                       "focused": focus is not None,
-                      "collapsed": collapsed and not tiles, "tiles": tiles}
+                      "collapsed": collapsed and not tiles and not cameras,
+                      "tiles": tiles, "cameras": cameras}
             focused = focus
-    live.update(t["name"] for t in stream_tiles(main, main_buttons)[0])
+    live.update(t["name"] for t in call_tiles(main, main_buttons)[0])
     live.update(name for name, is_live in voice_users(main) if is_live)
     state = {"discord": True, "canPopout": pop_button is not None and not popouts, "popout": popout,
              "live": sorted(live)}

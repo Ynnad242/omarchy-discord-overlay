@@ -1,6 +1,6 @@
 # Discord Overlay for Omarchy
 
-A Discord-style in-game overlay for the Omarchy shell, with three widgets that
+A Discord-style in-game overlay for the Omarchy shell, with four widgets that
 float on top of every workspace:
 
 - **Voice**: who's in your voice channel. People light up while talking, with
@@ -10,6 +10,10 @@ float on top of every workspace:
   stream, the overlay presses Discord's own **Pop Out** button, hides the
   pop-out window on a special workspace, and crops each stream out of it. Go
   back to Discord and the stream drops back into the main window.
+- **Cameras**: everyone's webcam in the call, tiled the same way as streams.
+  It comes from the same hidden pop-out, so it also works in calls where
+  nobody is streaming. Your own camera is left out unless you turn on
+  **Include mine** in settings.
 - **Controller**: a live drawing of your gamepad, PlayStation or Xbox style
   depending on what's plugged in.
 
@@ -44,7 +48,7 @@ it in; you can also add **Discord Overlay** from the bar's widget settings.
 - **Voice widget**: just a running Discord desktop client. The first time, Discord
   asks you to authorize the StreamKit overlay app; the token is saved to
   `~/.local/state/discord-overlay-token.json`.
-- **Stream widget**: Discord has to expose its accessibility tree, so launch it
+- **Stream and camera widgets**: Discord has to expose its accessibility tree, so launch it
   with:
 
   ```bash
@@ -70,7 +74,7 @@ mode) will say so and offer a **Restart Discord with accessibility** button.
 
 ## Discord version
 
-Last tested with **Discord 1.0.164**. See [CHANGELOG.md](CHANGELOG.md) for the
+Last tested with **Discord 1.0.174**. See [CHANGELOG.md](CHANGELOG.md) for the
 Discord version each release was tested with.
 
 This isn't affiliated with Discord. It uses Discord's local RPC and

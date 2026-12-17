@@ -5,7 +5,7 @@ import Quickshell.Io
 import Quickshell.Wayland
 import Quickshell.Widgets
 
-// Discord-style overlay with three widgets:
+// Discord-style overlay with four widgets:
 //  - Voice: who's in your voice channel (via discord_voice.py, which reads
 //    Discord's local RPC). People light up while talking, faded otherwise.
 //  - Stream: a live capture of a Go Live stream. When you leave the Discord
@@ -15,6 +15,8 @@ import Quickshell.Widgets
 //    your own is cropped out and tiled: side by side, stacked, or auto
 //    (1 → full, 2 → side by side, 3-4 → 2×2, …). Coming back to Discord closes that pop-out so the stream drops back
 //    into Discord.
+//  - Cameras: everyone's webcam, cropped out of the same hidden pop-out as the
+//    streams and tiled the same way. Your own camera only if you ask for it.
 //  - Controller: a live drawing of the connected gamepad (via controller.py),
 //    PS5 or Xbox style depending on what's plugged in.
 //
@@ -53,6 +55,12 @@ Item {
   readonly property var streamLayouts: [
     { id: "auto", label: "Auto grid" }, { id: "side", label: "Side by side" }, { id: "stacked", label: "Stacked" }
   ]
+  property bool cameraEnabled: true
+  property bool showOwnCamera: false
+  property real cameraX: -1
+  property real cameraY: -1
+  property real cameraWidth: 320
+  property string cameraLayout: "auto" // same choices as streamLayout
   property real voiceX: -1
   property real voiceY: -1
   property bool controllerEnabled: true
@@ -61,6 +69,7 @@ Item {
   property real controllerY: -1
   property real controllerWidth: 280
   readonly property int minStreamWidth: 240
+  readonly property int minCameraWidth: 160
   readonly property int minControllerWidth: 170
 
   // ── Live state ──────────────────────────────────────────────────────────
@@ -166,6 +175,8 @@ Item {
     && (root.editing || (root.active && root.hasStream && (!root.hasTileInfo || root.streamTiles.length > 0)))
   readonly property bool voiceShown: root.voiceEnabled
     && (root.editing || (root.active && root.hasVoice && root.voiceMembers.length > 0))
+  readonly property bool cameraShown: root.cameraEnabled
+    && (root.editing || (root.active && root.hasStream && root.cameraTiles.length > 0))
   readonly property bool controllerShown: root.controllerEnabled
     && (root.editing || (root.active && root.pad.connected === true))
   readonly property string controllerKind: root.controllerStyle !== "auto" ? root.controllerStyle
@@ -180,6 +191,13 @@ Item {
     const mine = root.selfNames.map(n => n.toLowerCase())
     return (root.popoutGeom.tiles || []).filter(t => mine.indexOf(t.name.toLowerCase()) < 0)
   }
+  readonly property var cameraTiles: {
+    if (!root.hasTileInfo) return []
+    const mine = root.showOwnCamera ? [] : root.selfNames.map(n => n.toLowerCase())
+    return (root.popoutGeom.cameras || []).filter(t => mine.indexOf(t.name.toLowerCase()) < 0)
+  }
+  // The hidden pop-out feeds both the stream and the camera widget.
+  readonly property bool popoutWanted: root.streamEnabled || root.cameraEnabled
 
   onSourceChanged: {
     if (root.source && Date.now() - root.lastPopoutPress < 5000) root.autoPopoutAddress = root.source.address
@@ -188,7 +206,7 @@ Item {
   onDiscordOnScreenChanged: root.discordOnScreen ? popIn() : (tryPopout(), stash())
   onActiveChanged: tryPopout()
   onCanPopoutChanged: tryPopout()
-  onStreamEnabledChanged: root.streamEnabled ? (tryPopout(), stash()) : unstash()
+  onPopoutWantedChanged: root.popoutWanted ? (tryPopout(), stash()) : unstash()
   onEditingChanged: if (!root.editing) root.settingsOpen = false
   // Switched off from the bar icon: give the stream back to Discord. Closing
   // the pop-out only puts the stream back in the main window if that window
@@ -218,7 +236,7 @@ Item {
   // Hide the pop-out on a special workspace. It's kept tiled there so it fills
   // the space and the stream is captured at a decent size.
   function stash() {
-    if (!root.opened || !root.hideSource || !root.streamEnabled || !root.source || root.discordOnScreen) return
+    if (!root.opened || !root.hideSource || !root.popoutWanted || !root.source || root.discordOnScreen) return
     dispatchMove(root.source.address, root.stashWorkspace)
     if (root.source.lastIpcObject && root.source.lastIpcObject.floating)
       dispatchWindow("float", root.source.address, "action = \"toggle\"")
@@ -230,15 +248,16 @@ Item {
     dispatchMove(root.source.address, Hyprland.focusedWorkspace.name)
   }
 
-  // Left Discord while watching a stream: press Discord's Pop Out button.
+  // Left Discord while in a call with streams or cameras: press Discord's Pop
+  // Out button.
   function tryPopout() {
-    if (!root.autoPopout || !root.streamEnabled || !root.active || root.hasStream || !root.canPopout) return
+    if (!root.autoPopout || !root.popoutWanted || !root.active || root.hasStream || !root.canPopout) return
     if (Date.now() - root.lastPopoutPress < 5000) return
     root.lastPopoutPress = Date.now()
     a11yHelper.write("popout\n")
   }
 
-  readonly property bool wantsGrid: root.streamEnabled && root.active && root.hasStream && root.hideSource
+  readonly property bool wantsGrid: root.popoutWanted && root.active && root.hasStream && root.hideSource
 
   // A focused (blown-up) stream only shows one person; switch the hidden
   // pop-out back to Discord's grid so every stream can be tiled.
@@ -250,23 +269,28 @@ Item {
     a11yHelper.write("grid\n")
   }
   // A pop-out that opens straight onto the hidden workspace is never laid
-  // out: its stream tiles are 0 pixels tall. Resizing it (float, then back
-  // to tiled) makes Discord lay it out, even while hidden.
+  // out: its stream tiles are 0 pixels tall. Resizing it (float at half
+  // size, then back to tiled) makes Discord lay it out, even while hidden.
+  // Floating alone isn't enough when the tiled pop-out already fills the
+  // screen: it floats at the same size and Discord sees no resize.
   property real lastNudge: 0
   function ensureLaidOut() {
     if (!root.popoutGeom || !root.popoutGeom.collapsed || !root.source) return
     if (!root.source.workspace || root.source.workspace.name !== root.stashWorkspace) return
     if (Date.now() - root.lastNudge < 3000) return
     root.lastNudge = Date.now()
-    dispatchWindow("float", root.source.address, "action = \"toggle\"")
-    unfloat.address = root.source.address
+    const addr = root.source.address
+    dispatchWindow("float", addr, "action = \"on\"")
+    dispatchWindow("resize", addr, "x = " + Math.max(640, Math.round(win.width / 2))
+                   + ", y = " + Math.max(360, Math.round(win.height / 2)))
+    unfloat.address = addr
     unfloat.start()
   }
   Timer {
     id: unfloat
     property string address
     interval: 500
-    onTriggered: root.dispatchWindow("float", address, "action = \"toggle\"")
+    onTriggered: root.dispatchWindow("float", address, "action = \"off\"")
   }
   Timer {
     interval: 2000
@@ -316,7 +340,8 @@ Item {
       hasStream: root.hasStream, canPopout: root.canPopout, a11yDiscord: root.a11yDiscord,
       sinceLastPress: Date.now() - root.lastPopoutPress, autoPopoutAddress: root.autoPopoutAddress,
       popoutGeom: root.popoutGeom, selfNames: root.selfNames, liveNames: root.liveNames,
-      streamTiles: root.streamTiles.map(t => t.name), pad: root.pad
+      streamTiles: root.streamTiles.map(t => t.name), cameraTiles: root.cameraTiles.map(t => t.name),
+      cameraEnabled: root.cameraEnabled, pad: root.pad
     })
   }
 
@@ -338,10 +363,13 @@ Item {
       autoPopout: root.autoPopout,
       autoPopoutAddress: root.autoPopoutAddress,
       extraGameClasses: root.extraGameClasses,
+      cameraEnabled: root.cameraEnabled,
+      showOwnCamera: root.showOwnCamera,
       controllerEnabled: root.controllerEnabled,
       controllerStyle: root.controllerStyle,
       stream: { x: root.streamX, y: root.streamY, width: root.streamWidth, layout: root.streamLayout },
       voice: { x: root.voiceX, y: root.voiceY },
+      camera: { x: root.cameraX, y: root.cameraY, width: root.cameraWidth, layout: root.cameraLayout },
       controller: { x: root.controllerX, y: root.controllerY, width: root.controllerWidth }
     }, null, 2))
   }
@@ -360,6 +388,14 @@ Item {
         if (s.autoPopout !== undefined) root.autoPopout = s.autoPopout
         if (s.autoPopoutAddress) root.autoPopoutAddress = s.autoPopoutAddress
         if (s.extraGameClasses) root.extraGameClasses = s.extraGameClasses
+        if (s.cameraEnabled !== undefined) root.cameraEnabled = s.cameraEnabled
+        if (s.showOwnCamera !== undefined) root.showOwnCamera = s.showOwnCamera
+        if (s.camera) {
+          if (s.camera.width) root.cameraWidth = s.camera.width
+          if (s.camera.layout) root.cameraLayout = s.camera.layout
+          if (s.camera.x !== undefined) root.cameraX = s.camera.x
+          if (s.camera.y !== undefined) root.cameraY = s.camera.y
+        }
         if (s.controllerEnabled !== undefined) root.controllerEnabled = s.controllerEnabled
         if (s.controllerStyle) root.controllerStyle = s.controllerStyle
         if (s.controller) {
@@ -509,12 +545,116 @@ Item {
     }
   }
 
+  // A capture of the hidden pop-out with each tile in it cropped out (a
+  // ShaderEffectSource per tile) and laid out in a grid sized to the count.
+  // Used by both the stream and the camera widget; height follows the width.
+  component TileWall: Item {
+    id: wall
+    property var tiles: []
+    property string layout: "auto"
+    property real srcW: 16
+    property real srcH: 9
+    property var captureSource: null
+    readonly property alias sourceSize: wallView.sourceSize
+    readonly property int count: Math.max(1, tiles.length)
+    readonly property int cols: layout === "side" ? count : layout === "stacked" ? 1 : Math.ceil(Math.sqrt(count))
+    readonly property int rows: Math.ceil(count / cols)
+    readonly property real gap: 6
+    readonly property real cellW: (width - (cols - 1) * gap) / cols
+    readonly property real cellH: Math.round(cellW * (tiles.length ? tiles[0].height / tiles[0].width : 9 / 16))
+    readonly property real captureScale: tiles.length ? cellW / tiles[0].width : 1
+    height: rows * cellH + (rows - 1) * gap
+
+    ScreencopyView {
+      id: wallView
+      width: wall.srcW * wall.captureScale
+      height: wall.srcH * wall.captureScale
+      captureSource: wall.captureSource
+      live: true
+      paintCursor: false
+      visible: wall.tiles.length > 0
+    }
+
+    Repeater {
+      model: wall.tiles
+      delegate: ClippingRectangle {
+        id: cell
+        required property var modelData
+        required property int index
+        readonly property int row: Math.floor(index / wall.cols)
+        // Centre a short last row (e.g. the third of three).
+        readonly property int inRow: row === wall.rows - 1 ? wall.tiles.length - row * wall.cols : wall.cols
+        x: (index % wall.cols) * (wall.cellW + wall.gap) + (wall.cols - inRow) * (wall.cellW + wall.gap) / 2
+        y: row * (wall.cellH + wall.gap)
+        width: wall.cellW
+        height: wall.cellH
+        radius: 10
+        color: "#000000"
+
+        ShaderEffectSource {
+          anchors.fill: parent
+          sourceItem: wallView
+          hideSource: true
+          live: true
+          sourceRect: Qt.rect(cell.modelData.x * wall.captureScale, cell.modelData.y * wall.captureScale,
+                              cell.modelData.width * wall.captureScale, cell.modelData.height * wall.captureScale)
+        }
+
+        Rectangle {
+          visible: cell.modelData.name !== "" && wall.tiles.length > 1
+          anchors { left: parent.left; bottom: parent.bottom; margins: 6 }
+          width: tileName.implicitWidth + 12
+          height: 20
+          radius: 5
+          color: Qt.rgba(0, 0, 0, 0.6)
+          Text {
+            id: tileName
+            anchors.centerIn: parent
+            text: cell.modelData.name
+            color: "white"
+            font.pixelSize: 12
+          }
+        }
+      }
+    }
+  }
+
+  // Edit-mode pill that cycles a widget's layout: auto grid → side by side → stacked.
+  component LayoutPill: Rectangle {
+    id: pill
+    property string layout
+    signal picked(string layout)
+    visible: root.editing
+    width: pillLabel.implicitWidth + 20
+    height: 24
+    radius: 12
+    color: pillArea.containsMouse ? "#5865F2" : Qt.rgba(0, 0, 0, 0.75)
+    Text {
+      id: pillLabel
+      anchors.centerIn: parent
+      text: "▦ " + root.streamLayouts.find(l => l.id === pill.layout).label
+      color: "white"
+      font.pixelSize: 12
+    }
+    MouseArea {
+      id: pillArea
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: {
+        const ids = root.streamLayouts.map(l => l.id)
+        pill.picked(ids[(ids.indexOf(pill.layout) + 1) % ids.length])
+      }
+    }
+  }
+
   // ── Keeping widgets apart ───────────────────────────────────────────────
   readonly property int widgetGap: 10
 
   function widgets() {
     return [
       { item: stream, on: root.streamEnabled, place: (x, y) => { root.streamX = x; root.streamY = y } },
+      { item: camera, on: root.cameraEnabled, place: (x, y) => { root.cameraX = x; root.cameraY = y } },
       { item: voice, on: root.voiceEnabled, place: (x, y) => { root.voiceX = x; root.voiceY = y } },
       { item: controller, on: root.controllerEnabled, place: (x, y) => { root.controllerX = x; root.controllerY = y } }
     ].filter(w => w.on)
@@ -654,7 +794,7 @@ Item {
 
   PanelWindow {
     id: win
-    visible: root.editing || (root.active && (root.streamShown || root.voiceShown || root.controllerShown))
+    visible: root.editing || (root.active && (root.streamShown || root.cameraShown || root.voiceShown || root.controllerShown))
     screen: Quickshell.screens.find(s => Hyprland.focusedMonitor && s.name === Hyprland.focusedMonitor.name) || Quickshell.screens[0]
     color: "transparent"
     anchors { top: true; bottom: true; left: true; right: true }
@@ -850,7 +990,7 @@ Item {
 
     // ── Stream ────────────────────────────────────────────────────────────
     // One capture of the hidden pop-out; each stream tile in it is cropped out
-    // with a ShaderEffectSource and laid out in a grid sized to the count.
+    // and laid out in a grid sized to the count.
     Item {
       id: stream
       onWidthChanged: root.queueResolve(stream, null)
@@ -859,73 +999,22 @@ Item {
       x: root.streamX >= 0 ? Math.min(root.streamX, win.width - width) : win.width - width - 20
       y: root.streamY >= 0 ? Math.min(root.streamY, win.height - height) : 20
       width: root.streamWidth
+      height: streamWall.height
 
-      // Size of the pop-out in the same coordinates as the tiles.
-      readonly property real srcW: root.hasTileInfo ? root.popoutGeom.width : (view.sourceSize.width || 16)
-      readonly property real srcH: root.hasTileInfo ? root.popoutGeom.height : (view.sourceSize.height || 9)
+      // With no accessibility info the whole pop-out window is one tile.
+      readonly property real srcW: root.hasTileInfo ? root.popoutGeom.width : (streamWall.sourceSize.width || 16)
+      readonly property real srcH: root.hasTileInfo ? root.popoutGeom.height : (streamWall.sourceSize.height || 9)
       readonly property var tiles: root.hasTileInfo ? root.streamTiles
         : root.hasStream ? [{ name: "", x: 0, y: 0, width: srcW, height: srcH }] : []
-      readonly property int count: Math.max(1, tiles.length)
-      readonly property int cols: root.streamLayout === "side" ? count
-        : root.streamLayout === "stacked" ? 1 : Math.ceil(Math.sqrt(count))
-      readonly property int rows: Math.ceil(count / cols)
-      readonly property real gap: 6
-      readonly property real cellW: (width - (cols - 1) * gap) / cols
-      readonly property real cellH: Math.round(cellW * (tiles.length ? tiles[0].height / tiles[0].width : 9 / 16))
-      readonly property real captureScale: tiles.length ? cellW / tiles[0].width : 1
-      height: rows * cellH + (rows - 1) * gap
 
-      ScreencopyView {
-        id: view
-        width: stream.srcW * stream.captureScale
-        height: stream.srcH * stream.captureScale
+      TileWall {
+        id: streamWall
+        width: parent.width
+        tiles: stream.tiles
+        layout: root.streamLayout
+        srcW: stream.srcW
+        srcH: stream.srcH
         captureSource: root.streamShown && root.hasStream ? root.source.wayland : null
-        live: true
-        paintCursor: false
-        visible: stream.tiles.length > 0
-      }
-
-      Repeater {
-        model: stream.tiles
-        delegate: ClippingRectangle {
-          id: cell
-          required property var modelData
-          required property int index
-          readonly property int row: Math.floor(index / stream.cols)
-          // Centre a short last row (e.g. the third stream of three).
-          readonly property int inRow: row === stream.rows - 1 ? stream.tiles.length - row * stream.cols : stream.cols
-          x: (index % stream.cols) * (stream.cellW + stream.gap) + (stream.cols - inRow) * (stream.cellW + stream.gap) / 2
-          y: row * (stream.cellH + stream.gap)
-          width: stream.cellW
-          height: stream.cellH
-          radius: 10
-          color: "#000000"
-
-          ShaderEffectSource {
-            anchors.fill: parent
-            sourceItem: view
-            hideSource: true
-            live: true
-            sourceRect: Qt.rect(cell.modelData.x * stream.captureScale, cell.modelData.y * stream.captureScale,
-                                cell.modelData.width * stream.captureScale, cell.modelData.height * stream.captureScale)
-          }
-
-          Rectangle {
-            visible: cell.modelData.name !== "" && stream.tiles.length > 1
-            anchors { left: parent.left; bottom: parent.bottom; margins: 6 }
-            width: tileName.implicitWidth + 12
-            height: 20
-            radius: 5
-            color: Qt.rgba(0, 0, 0, 0.6)
-            Text {
-              id: tileName
-              anchors.centerIn: parent
-              text: cell.modelData.name
-              color: "white"
-              font.pixelSize: 12
-            }
-          }
-        }
       }
 
       // Keep nudging a focused pop-out back to the grid in case a press is lost.
@@ -975,38 +1064,86 @@ Item {
         onClicked: { root.streamEnabled = false; root.saveState() }
       }
 
-      // Click to cycle the layout: auto grid → side by side → stacked.
-      Rectangle {
-        visible: root.editing
+      LayoutPill {
         anchors { top: parent.top; left: parent.left; margins: 8 }
-        width: layoutLabel.implicitWidth + 20
-        height: 24
-        radius: 12
-        color: layoutArea.containsMouse ? "#5865F2" : Qt.rgba(0, 0, 0, 0.75)
-        Text {
-          id: layoutLabel
-          anchors.centerIn: parent
-          text: "▦ " + root.streamLayouts.find(l => l.id === root.streamLayout).label
-          color: "white"
-          font.pixelSize: 12
-        }
-        MouseArea {
-          id: layoutArea
-          anchors.fill: parent
-          hoverEnabled: true
-          cursorShape: Qt.PointingHandCursor
-          onClicked: {
-            const ids = root.streamLayouts.map(l => l.id)
-            root.streamLayout = ids[(ids.indexOf(root.streamLayout) + 1) % ids.length]
-            root.saveState()
-          }
-        }
+        layout: root.streamLayout
+        onPicked: l => { root.streamLayout = l; root.saveState() }
       }
 
       ResizeGrip {
         target: stream
         onPinned: { root.streamX = stream.x; root.streamY = stream.y }
         onResized: w => root.streamWidth = Math.max(root.minStreamWidth, w)
+      }
+    }
+
+    // ── Cameras ───────────────────────────────────────────────────────────
+    // Same hidden pop-out as the streams; the tiles with a camera on.
+    Item {
+      id: camera
+      onWidthChanged: root.queueResolve(camera, null)
+      onHeightChanged: root.queueResolve(camera, null)
+      visible: root.cameraShown
+      x: root.cameraX >= 0 ? Math.min(root.cameraX, win.width - width) : win.width - width - 20
+      y: root.cameraY >= 0 ? Math.min(root.cameraY, win.height - height) : win.height - height - 20
+      width: root.cameraWidth
+      height: camWall.height
+
+      TileWall {
+        id: camWall
+        width: parent.width
+        tiles: root.cameraTiles
+        layout: root.cameraLayout
+        srcW: root.hasTileInfo ? root.popoutGeom.width : 16
+        srcH: root.hasTileInfo ? root.popoutGeom.height : 9
+        captureSource: root.cameraShown && root.hasStream && root.cameraTiles.length > 0 ? root.source.wayland : null
+      }
+
+      Rectangle {
+        visible: root.cameraTiles.length === 0
+        anchors.fill: parent
+        radius: 10
+        color: "#000000"
+        Text {
+          anchors.centerIn: parent
+          width: parent.width - 32
+          horizontalAlignment: Text.AlignHCenter
+          wrapMode: Text.WordWrap
+          text: "Cameras · turn up when someone in your call has theirs on"
+          color: "#b5bac1"
+          font.pixelSize: 14
+        }
+      }
+
+      Rectangle {
+        anchors.fill: parent
+        radius: 10
+        color: "transparent"
+        border.width: root.editing ? 2 : 0
+        border.color: "#5865F2"
+      }
+
+      MoveArea {
+        target: camera
+        onMoved: (x, y) => root.dragTo(camera, x, y)
+      }
+
+      CloseButton {
+        visible: root.editing
+        anchors { top: parent.top; right: parent.right; margins: 8 }
+        onClicked: { root.cameraEnabled = false; root.saveState() }
+      }
+
+      LayoutPill {
+        anchors { top: parent.top; left: parent.left; margins: 8 }
+        layout: root.cameraLayout
+        onPicked: l => { root.cameraLayout = l; root.saveState() }
+      }
+
+      ResizeGrip {
+        target: camera
+        onPinned: { root.cameraX = camera.x; root.cameraY = camera.y }
+        onResized: w => root.cameraWidth = Math.max(root.minCameraWidth, w)
       }
     }
 
@@ -1162,6 +1299,23 @@ Item {
 
         Rectangle { width: parent.width; height: 1; color: "#3f4147" }
 
+        Text { text: "Cameras"; color: "#b5bac1"; font.pixelSize: 13 }
+        Row {
+          spacing: 8
+          Button {
+            label: "Everyone else's"
+            selected: !root.showOwnCamera
+            onClicked: { root.showOwnCamera = false; root.saveState() }
+          }
+          Button {
+            label: "Include mine"
+            selected: root.showOwnCamera
+            onClicked: { root.showOwnCamera = true; root.saveState() }
+          }
+        }
+
+        Rectangle { width: parent.width; height: 1; color: "#3f4147" }
+
         Text { text: "Controller style"; color: "#b5bac1"; font.pixelSize: 13 }
         Row {
           spacing: 8
@@ -1194,6 +1348,11 @@ Item {
                 : root.streamTiles.length === 1 ? "Showing 1 stream"
                 : "Showing " + root.streamTiles.length + " streams",
               add: () => { root.streamEnabled = true; root.saveState(); root.queueResolve(null, stream) } },
+            { name: "Cameras", enabled: root.cameraEnabled,
+              note: root.cameraTiles.length === 0 ? "Nobody's camera is on"
+                : root.cameraTiles.length === 1 ? "Showing 1 camera"
+                : "Showing " + root.cameraTiles.length + " cameras",
+              add: () => { root.cameraEnabled = true; root.saveState(); root.queueResolve(null, camera) } },
             { name: "Controller", enabled: root.controllerEnabled,
               note: root.pad.connected ? root.pad.name : "No controller connected",
               add: () => { root.controllerEnabled = true; root.saveState(); root.queueResolve(null, controller) } }
